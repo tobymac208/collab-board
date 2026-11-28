@@ -10,6 +10,7 @@ import {
   type ServerMessage,
   type User,
 } from "@collab/shared";
+import type { ServerConfig } from "../config.ts";
 import type { DB } from "../db/schema.ts";
 import { createAppServer, WS_PATH, type AppServerOptions } from "../server.ts";
 import { createTestDb } from "./pglite.ts";
@@ -46,9 +47,10 @@ export async function startServer(
   db: DB,
   allowedOrigins: string[] = [],
   options: AppServerOptions = {},
+  config: Partial<ServerConfig> = {},
 ): Promise<TestServer> {
   const { http, wss, flushCardText } = createAppServer(
-    { port: 0, allowedOrigins, cookieSecure: false },
+    { port: 0, allowedOrigins, cookieSecure: false, ...config },
     db,
     // Quick card text saves, so tests don't wait a second for each.
     { cardTextSaveDelayMs: 20, ...options },

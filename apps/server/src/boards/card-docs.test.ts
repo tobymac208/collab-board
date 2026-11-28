@@ -272,7 +272,8 @@ describe("card text documents", () => {
     const doc = await openDoc(alice, board.id, card.id);
     await expect(
       edit(alice, doc, board.id, card.id, (d) =>
-        editText(d, "description", 0, 0, "x".repeat(270_000)),
+        // Over the 256 KB document limit, but within one message.
+        editText(d, "description", 0, 0, "x".repeat(140_000)),
       ),
     ).rejects.toMatchObject({ code: "conflict" });
   });

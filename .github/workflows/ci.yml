@@ -15,6 +15,16 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
+    services:
+      # For the RedisBus test; everything else runs without it.
+      redis:
+        image: redis:8-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 2s --health-timeout 3s --health-retries 15
+    env:
+      TEST_REDIS_URL: redis://localhost:6379
     steps:
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v6

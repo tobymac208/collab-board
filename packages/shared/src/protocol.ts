@@ -37,7 +37,7 @@ import { BoardMember, BoardSummary, Card, Column, User, Viewer, fields } from ".
  * it no longer has them all.
  *
  * Card text: a card's title and description are a CRDT document (see
- * crdt.ts), synced separately from the board's ordered changes. Opening a
+ * crdt.ts; v7 switched from Yjs to our own format), synced separately from the board's ordered changes. Opening a
  * card exchanges state vectors (`card_doc_open` / `card_doc_sync`), then
  * edits flow both ways as `card_doc_update`, relayed to everyone viewing the
  * board. Updates merge in any order and applying one twice is harmless, so
@@ -47,7 +47,7 @@ import { BoardMember, BoardSummary, Card, Column, User, Viewer, fields } from ".
  * `card_awareness`, relayed and never stored.
  */
 
-export const PROTOCOL_VERSION = 6;
+export const PROTOCOL_VERSION = 7;
 
 // ---- client -> server ----------------------------------------------------
 

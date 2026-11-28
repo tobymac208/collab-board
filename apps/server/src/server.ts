@@ -33,6 +33,8 @@ import { StoreError } from "./boards/store.ts";
 import { dirtyCardIds, saveCardText as saveCardTextNow } from "./boards/card-docs.ts";
 import { handleRequest } from "./ws/handlers.ts";
 import { Hub } from "./ws/hub.ts";
+import type { Bus } from "./ws/bus.ts";
+import { metrics, registry } from "./metrics.ts";
 
 export const WS_PATH = "/ws";
 
@@ -56,7 +58,22 @@ export interface AppServerOptions {
   sessionCheckIntervalMs?: number;
   /** Replaces the card text save, so tests can make it fail. */
   saveCardText?: typeof saveCardTextNow;
+  /** How this instance reaches the others (Redis in production); none by default. */
+  bus?: Bus;
 }
+
+/** Bus channel announcing ended sessions, so every instance disconnects their sockets. */
+const SESSIONS_CHANNEL = "sessions:ended";
+
+/** HTTP routes counted by name in metrics; anything else counts as "other". */
+const METRIC_ROUTES = new Set([
+  "GET /health",
+  "GET /metrics",
+  "POST /auth/signup",
+  "POST /auth/login",
+  "POST /auth/logout",
+  "GET /auth/me",
+]);
 
 /** Longest wait between retries of a failed card text save. */
 const MAX_TEXT_RETRY_MS = 30_000;
@@ -145,12 +162,13 @@ export function createAppServer(
     sessionCheckIntervalMs = 60_000,
     cardTextSaveDelayMs = 1_000,
     saveCardText: saveCardTextStore = saveCardTextNow,
+    bus,
   }: AppServerOptions = {},
 ): { http: Server; wss: WebSocketServer; hub: Hub; flushCardText: () => Promise<void> } {
   const isAllowedOrigin = (origin: string | undefined) =>
     config.allowedOrigins.length === 0 || (!!origin && config.allowedOrigins.includes(origin));
 
-  const hub = new Hub();
+  const hub = new Hub(bus);
 
   // ---- card text: refresh the plain-text copy shortly after edits ------------
 
@@ -177,8 +195,10 @@ export function createAppServer(
     try {
       const event = await saveCardTextStore(db, cardId);
       textFailures.delete(cardId);
+      metrics.cardTextSaves.inc({ outcome: "ok" });
       if (event && "card" in event) hub.toBoard(event.card.boardId, event);
     } catch (err) {
+      metrics.cardTextSaves.inc({ outcome: "failed" });
       const failures = (textFailures.get(cardId) ?? 0) + 1;
       textFailures.set(cardId, failures);
       const delay = Math.min(MAX_TEXT_RETRY_MS, cardTextSaveDelayMs * 2 ** failures);
@@ -206,6 +226,19 @@ export function createAppServer(
   /** Open sockets per session, so logging out also disconnects them. */
   const socketsBySession = new Map<string, Set<WebSocket>>();
 
+  function endSession(sessionId: string, reason: string): void {
+    for (const socket of socketsBySession.get(sessionId) ?? []) {
+      hub.remove(socket); // stop broadcasts now, not after the close handshake
+      socket.close(CLOSE_SESSION_ENDED, reason);
+    }
+  }
+
+  // A logout handled by another instance disconnects this one's sockets too.
+  hub.bus.subscribe(SESSIONS_CHANNEL, (payload) => {
+    const sessionId = (payload as { sessionId?: unknown } | null)?.sessionId;
+    if (typeof sessionId === "string") endSession(sessionId, "logged out");
+  });
+
   // ---- HTTP API ------------------------------------------------------------
 
   async function route(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -214,6 +247,16 @@ export function createAppServer(
 
     if (req.method === "GET" && pathname === "/health") {
       sendJson(res, 200, { status: "ok" });
+      return;
+    }
+
+    if (req.method === "GET" && pathname === "/metrics") {
+      // Optionally protected, for when the port is reachable from outside.
+      if (config.metricsToken && req.headers.authorization !== `Bearer ${config.metricsToken}`) {
+        throw new HttpError(401, "unauthenticated", "metrics token required");
+      }
+      res.writeHead(200, { "content-type": registry.contentType });
+      res.end(await registry.metrics());
       return;
     }
 
@@ -274,9 +317,8 @@ export function createAppServer(
       case "POST /auth/logout": {
         if (token) {
           const sessionId = await deleteSession(db, token);
-          for (const socket of socketsBySession.get(sessionId) ?? []) {
-            socket.close(CLOSE_SESSION_ENDED, "logged out");
-          }
+          endSession(sessionId, "logged out");
+          hub.bus.publish(SESSIONS_CHANNEL, { sessionId });
         }
         res.writeHead(204, { "set-cookie": clearedSessionCookie(config.cookieSecure) }).end();
         return;
@@ -293,6 +335,13 @@ export function createAppServer(
   }
 
   const http = createServer((req, res) => {
+    res.on("finish", () => {
+      const key = `${req.method} ${new URL(req.url ?? "/", "http://localhost").pathname}`;
+      metrics.httpRequests.inc({
+        route: METRIC_ROUTES.has(key) ? key : "other",
+        status: String(res.statusCode),
+      });
+    });
     route(req, res).catch((err: unknown) => {
       if (res.headersSent) {
         res.destroy();
@@ -387,6 +436,8 @@ export function createAppServer(
         send(socket, { type: "pong", sentAt: msg.sentAt, serverTime: Date.now() });
         return;
       }
+      const stopTimer = metrics.requests.startTimer({ type: msg.type });
+      let outcome = "ok";
       try {
         // The cookie was checked at upgrade time, but the session may since
         // have expired or been deleted (by a logout this server didn't see,
@@ -403,6 +454,7 @@ export function createAppServer(
         for (const event of events) send(socket, { ...event, requestId: msg.requestId });
         send(socket, { type: "ack", requestId: msg.requestId });
       } catch (err) {
+        outcome = err instanceof StoreError ? err.code : "internal";
         if (err instanceof StoreError) {
           send(socket, {
             type: "error",
@@ -419,6 +471,8 @@ export function createAppServer(
           code: "internal",
           message: "internal error",
         });
+      } finally {
+        stopTimer({ outcome });
       }
     }
 
@@ -460,10 +514,7 @@ export function createAppServer(
     // Only act on sessions we asked about; new ones may have connected meanwhile.
     for (const sessionId of checked) {
       if (active.has(sessionId)) continue;
-      for (const socket of socketsBySession.get(sessionId) ?? []) {
-        hub.remove(socket); // stop broadcasts now, not after the close handshake
-        socket.close(CLOSE_SESSION_ENDED, "session ended");
-      }
+      endSession(sessionId, "session ended");
     }
   }
 
@@ -473,6 +524,7 @@ export function createAppServer(
   sessionCheck.unref();
   http.on("close", () => {
     clearInterval(sessionCheck);
+    hub.stop();
     stopped = true;
     for (const timer of textTimers.values()) clearTimeout(timer);
   });
