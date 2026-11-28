@@ -7,6 +7,10 @@ export interface ServerConfig {
   allowedOrigins: string[];
   /** Mark the session cookie `Secure` (HTTPS only). */
   cookieSecure: boolean;
+  /** Redis for talking to other instances; unset runs a single instance. */
+  redisUrl?: string;
+  /** If set, GET /metrics requires `Authorization: Bearer <token>`. */
+  metricsToken?: string;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
@@ -23,7 +27,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     throw new Error("ALLOWED_ORIGINS must be set in production");
   }
   const cookieSecure = env.COOKIE_SECURE ? env.COOKIE_SECURE === "true" : production;
-  return { port, allowedOrigins, cookieSecure };
+  return {
+    port,
+    allowedOrigins,
+    cookieSecure,
+    ...(env.REDIS_URL ? { redisUrl: env.REDIS_URL } : {}),
+    ...(env.METRICS_TOKEN ? { metricsToken: env.METRICS_TOKEN } : {}),
+  };
 }
 
 export function loadDatabaseUrl(env: NodeJS.ProcessEnv = process.env): string {

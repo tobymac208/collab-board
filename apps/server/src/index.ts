@@ -4,12 +4,21 @@ import { migrateToLatest } from "./db/migrate.ts";
 import { deleteExpiredSessions } from "./auth/sessions.ts";
 import { pruneHistory } from "./boards/store.ts";
 import { createAppServer, WS_PATH } from "./server.ts";
+import { LocalBus, RedisBus, type Bus } from "./ws/bus.ts";
 
 const config = loadConfig();
 const db = connect(loadDatabaseUrl());
 await migrateToLatest(db);
 
-const { http, wss, flushCardText } = createAppServer(config, db);
+// With Redis, several instances can serve the same boards; without, one.
+const bus: Bus = config.redisUrl
+  ? await RedisBus.connect(config.redisUrl, (err) => console.error("redis error", err))
+  : new LocalBus();
+console.log(
+  config.redisUrl ? `instance ${bus.instanceId} using Redis` : "single instance (no REDIS_URL)",
+);
+
+const { http, wss, flushCardText } = createAppServer(config, db, { bus });
 
 wss.on("connection", (socket, req) => {
   console.log(
@@ -44,7 +53,9 @@ function shutdown(signal: string): void {
     // Save any card text copies still waiting on their debounce, then exit.
     flushCardText()
       .catch((err: unknown) => console.error("saving card text on shutdown failed", err))
-      .finally(() => db.destroy().finally(() => process.exit(0)));
+      .finally(() =>
+        Promise.allSettled([bus.close(), db.destroy()]).finally(() => process.exit(0)),
+      );
   });
   // Don't hang forever on stuck connections.
   setTimeout(() => process.exit(1), 5_000).unref();

@@ -15,5 +15,16 @@ services:
       timeout: 3s
       retries: 15
 
+  # Lets several server instances share boards (pub/sub only; nothing stored).
+  redis:
+    image: redis:8-alpine
+    ports:
+      - "127.0.0.1:6379:6379" # no auth, so reachable from this machine only
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
 volumes:
   pgdata:

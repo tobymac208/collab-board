@@ -1,6 +1,8 @@
-import { Awareness, applyAwarenessUpdate, encodeAwarenessUpdate } from "y-protocols/awareness";
 import {
+  Awareness,
+  applyAwarenessUpdate,
   applyUpdate,
+  encodeAwarenessUpdate,
   diffSince,
   encodeState,
   encodeStateVector,
@@ -166,23 +168,20 @@ export class CardDocs {
       }
       this.#changed();
     });
-    entry.awareness.on(
-      "update",
-      (
-        { added, updated, removed }: Record<"added" | "updated" | "removed", number[]>,
-        origin: unknown,
-      ) => {
-        this.#changed();
-        if (origin === REMOTE || !this.#live) return;
-        const changed = [...added, ...updated, ...removed];
-        void this.send({
-          type: "card_awareness",
-          boardId: this.boardId,
-          cardId,
-          update: toBase64(encodeAwarenessUpdate(entry.awareness, changed)),
-        }).catch(() => {});
-      },
-    );
+    entry.awareness.on("update", ({ added, updated, removed }, origin) => {
+      this.#changed();
+      // Only announce our own changes: not others' states we merely heard
+      // about, and not others we stopped hearing from (a timeout here says
+      // nothing about whether they're still connected to everyone else).
+      if (origin === REMOTE || origin === "timeout" || !this.#live) return;
+      const changed = [...added, ...updated, ...removed];
+      void this.send({
+        type: "card_awareness",
+        boardId: this.boardId,
+        cardId,
+        update: toBase64(encodeAwarenessUpdate(entry.awareness, changed)),
+      }).catch(() => {});
+    });
     this.#entries.set(cardId, entry);
     return entry;
   }

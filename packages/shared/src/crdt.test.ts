@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   applyUpdate,
   createUndo,
@@ -119,6 +119,100 @@ describe("card text CRDT", () => {
     undo.redo();
     expect(readText(doc, "title")).toBe("theirs base mine");
     undo.destroy();
+  });
+
+  it("undoes a deletion by typing the text back where it was", () => {
+    vi.useFakeTimers();
+    try {
+      const doc = seeded("The quick brown fox");
+      const mine = Symbol("me");
+      const undo = createUndo(doc, "title", mine);
+      editText(doc, "title", 4, 6, "", mine); // delete "quick "
+      expect(readText(doc, "title")).toBe("The brown fox");
+      // Someone else edits on both sides meanwhile.
+      editText(doc, "title", 0, 0, ">> ", "remote");
+      editText(doc, "title", readText(doc, "title").length, 0, "!", "remote");
+      undo.undo();
+      expect(readText(doc, "title")).toBe(">> The quick brown fox!");
+      undo.redo();
+      expect(readText(doc, "title")).toBe(">> The brown fox!");
+      undo.undo();
+      expect(readText(doc, "title")).toBe(">> The quick brown fox!");
+      // And a peer sees the same result.
+      const peer = newCardDoc();
+      applyUpdate(peer, encodeState(doc));
+      expect(readText(peer, "title")).toBe(">> The quick brown fox!");
+      undo.destroy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("undoes a replacement (selection typed over) in one step", () => {
+    const doc = seeded("pick red");
+    const mine = Symbol("me");
+    const undo = createUndo(doc, "title", mine);
+    editText(doc, "title", 5, 3, "blue", mine);
+    expect(readText(doc, "title")).toBe("pick blue");
+    undo.undo();
+    expect(readText(doc, "title")).toBe("pick red");
+    undo.redo();
+    expect(readText(doc, "title")).toBe("pick blue");
+    undo.destroy();
+  });
+
+  it("undoes separate bursts of typing one at a time", () => {
+    vi.useFakeTimers();
+    try {
+      const doc = seeded("");
+      const mine = Symbol("me");
+      const undo = createUndo(doc, "title", mine);
+      editText(doc, "title", 0, 0, "one", mine);
+      vi.advanceTimersByTime(1000);
+      editText(doc, "title", 3, 0, " two", mine);
+      undo.undo();
+      expect(readText(doc, "title")).toBe("one");
+      undo.undo();
+      expect(readText(doc, "title")).toBe("");
+      undo.redo();
+      undo.redo();
+      expect(readText(doc, "title")).toBe("one two");
+      undo.destroy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("cancels out text typed and deleted within one burst", () => {
+    const doc = seeded("");
+    const mine = Symbol("me");
+    const undo = createUndo(doc, "title", mine);
+    editText(doc, "title", 0, 0, "abc", mine);
+    editText(doc, "title", 2, 1, "", mine); // backspace the "c" straight away
+    undo.undo();
+    expect(readText(doc, "title")).toBe(""); // not "c"
+    undo.redo();
+    expect(readText(doc, "title")).toBe("ab");
+    undo.destroy();
+  });
+
+  it("keeps undoing older steps after an undo retyped their text", () => {
+    vi.useFakeTimers();
+    try {
+      const doc = seeded("");
+      const mine = Symbol("me");
+      const undo = createUndo(doc, "title", mine);
+      editText(doc, "title", 0, 0, "abc", mine);
+      vi.advanceTimersByTime(1000);
+      editText(doc, "title", 2, 1, "", mine); // a separate step: delete "c"
+      undo.undo(); // types "c" back, as a new character
+      expect(readText(doc, "title")).toBe("abc");
+      undo.undo(); // removes the whole "abc", including the retyped "c"
+      expect(readText(doc, "title")).toBe("");
+      undo.destroy();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("recognises an empty diff", () => {
