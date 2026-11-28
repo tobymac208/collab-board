@@ -205,7 +205,10 @@ export function applyAwarenessUpdate(
       typeof e === "object" &&
       e !== null &&
       Number.isSafeInteger((e as AwarenessEntry).client) &&
-      Number.isSafeInteger((e as AwarenessEntry).clock),
+      Number.isSafeInteger((e as AwarenessEntry).clock) &&
+      // A state (null means "gone") must be given, not just missing.
+      Object.hasOwn(e, "state") &&
+      (e as AwarenessEntry).state !== undefined,
   );
   awareness.applyEntries(valid, origin);
 }

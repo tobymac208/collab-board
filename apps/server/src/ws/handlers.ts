@@ -86,8 +86,10 @@ export async function handleRequest(
       // change that lands in that window arrives as an event the client
       // recognises as already included by its revision.
       await store.requireAccess(db, uid, msg.boardId);
-      hub.open(socket, msg.boardId);
       try {
+        // Waits for the cross-instance subscription to be active, so changes
+        // made on other instances after the read below still reach us.
+        await hub.open(socket, msg.boardId);
         // A client that already has the board at some revision gets just the
         // changes since, if the log still has them all.
         if (msg.sinceRevision !== undefined) {

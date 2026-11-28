@@ -234,10 +234,12 @@ export function createAppServer(
   }
 
   // A logout handled by another instance disconnects this one's sockets too.
-  hub.bus.subscribe(SESSIONS_CHANNEL, (payload) => {
-    const sessionId = (payload as { sessionId?: unknown } | null)?.sessionId;
-    if (typeof sessionId === "string") endSession(sessionId, "logged out");
-  });
+  hub.bus
+    .subscribe(SESSIONS_CHANNEL, (payload) => {
+      const sessionId = (payload as { sessionId?: unknown } | null)?.sessionId;
+      if (typeof sessionId === "string") endSession(sessionId, "logged out");
+    })
+    .catch(() => {}); // logged by the bus; the periodic session check still applies
 
   // ---- HTTP API ------------------------------------------------------------
 
@@ -335,8 +337,15 @@ export function createAppServer(
   }
 
   const http = createServer((req, res) => {
+    // Parsed here, safely: a malformed request target must not throw inside
+    // an event listener (that would crash the process).
+    let key = "other";
+    try {
+      key = `${req.method} ${new URL(req.url ?? "/", "http://localhost").pathname}`;
+    } catch {
+      // stays "other"
+    }
     res.on("finish", () => {
-      const key = `${req.method} ${new URL(req.url ?? "/", "http://localhost").pathname}`;
       metrics.httpRequests.inc({
         route: METRIC_ROUTES.has(key) ? key : "other",
         status: String(res.statusCode),

@@ -183,6 +183,38 @@ describe("card text CRDT", () => {
     }
   });
 
+  it("cancels out text typed and deleted within one burst", () => {
+    const doc = seeded("");
+    const mine = Symbol("me");
+    const undo = createUndo(doc, "title", mine);
+    editText(doc, "title", 0, 0, "abc", mine);
+    editText(doc, "title", 2, 1, "", mine); // backspace the "c" straight away
+    undo.undo();
+    expect(readText(doc, "title")).toBe(""); // not "c"
+    undo.redo();
+    expect(readText(doc, "title")).toBe("ab");
+    undo.destroy();
+  });
+
+  it("keeps undoing older steps after an undo retyped their text", () => {
+    vi.useFakeTimers();
+    try {
+      const doc = seeded("");
+      const mine = Symbol("me");
+      const undo = createUndo(doc, "title", mine);
+      editText(doc, "title", 0, 0, "abc", mine);
+      vi.advanceTimersByTime(1000);
+      editText(doc, "title", 2, 1, "", mine); // a separate step: delete "c"
+      undo.undo(); // types "c" back, as a new character
+      expect(readText(doc, "title")).toBe("abc");
+      undo.undo(); // removes the whole "abc", including the retyped "c"
+      expect(readText(doc, "title")).toBe("");
+      undo.destroy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("recognises an empty diff", () => {
     const a = seeded("same");
     const b = loadCardDoc(encodeState(a));

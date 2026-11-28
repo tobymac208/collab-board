@@ -82,7 +82,12 @@ describe("Awareness", () => {
 
   it("ignores malformed updates", () => {
     const a = new Awareness({ clientID: 1 });
-    for (const junk of ["nope", "{}", JSON.stringify([{ client: "x", clock: 1 }])]) {
+    for (const junk of [
+      "nope",
+      "{}",
+      JSON.stringify([{ client: "x", clock: 1 }]),
+      JSON.stringify([{ client: 2, clock: 1 }]), // no state at all
+    ]) {
       applyAwarenessUpdate(a, new TextEncoder().encode(junk), "remote");
     }
     expect([...a.getStates().keys()]).toEqual([1]);

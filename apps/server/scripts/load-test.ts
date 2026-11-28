@@ -31,12 +31,34 @@ const { values: args } = parseArgs({
   },
 });
 
-const targets = args.targets.split(",").map((t) => t.trim().replace(/\/$/, ""));
-const userCount = Number(args.users);
-const perBoard = Number(args["per-board"]);
-const rate = Number(args.rate);
-const durationS = Number(args.duration);
+/** Exits with a message unless `text` is a plain decimal number meeting the contract. */
+function numberArg(name: string, text: string, integer: boolean): number {
+  // Number("") is 0 and Number("0x10") is 16: accept only plain decimals.
+  const pattern = integer ? /^\d+$/ : /^\d+(\.\d+)?$/;
+  const value = Number(text);
+  if (!pattern.test(text.trim()) || !Number.isFinite(value) || value <= 0) {
+    console.error(`--${name} must be a positive ${integer ? "integer" : "number"}, got "${text}"`);
+    process.exit(2);
+  }
+  return value;
+}
+
+const targets = args.targets
+  .split(",")
+  .map((t) => t.trim().replace(/\/$/, ""))
+  .filter(Boolean);
+if (targets.length === 0) {
+  console.error("--targets needs at least one server URL");
+  process.exit(2);
+}
+const userCount = numberArg("users", args.users, true);
+const perBoard = numberArg("per-board", args["per-board"], true);
+const rate = numberArg("rate", args.rate, false);
+const durationS = numberArg("duration", args.duration, false);
 const origin = args.origin;
+
+/** A request with no ack or error by then counts as failed. */
+const REQUEST_TIMEOUT_MS = 10_000;
 
 interface Person {
   index: number;
@@ -49,7 +71,7 @@ interface Person {
   ownCards: string[];
   /** Cards this person has seen arrive, so moves aren't counted as new deliveries. */
   seen: Set<string>;
-  pending: Map<string, { sentAt: number; resolve: (msg: Msg) => void }>;
+  pending: Map<string, { settle: (msg: Msg) => void }>;
 }
 
 type Msg = { type: string; requestId?: string; [key: string]: unknown };
@@ -57,6 +79,7 @@ type Msg = { type: string; requestId?: string; [key: string]: unknown };
 const requestLatencies: number[] = [];
 const fanoutLatencies: number[] = [];
 let errors = 0;
+let timeouts = 0;
 let disconnects = 0;
 let expectedDeliveries = 0;
 let deliveries = 0;
@@ -95,6 +118,10 @@ function connect(person: Person): Promise<void> {
     ws.on("error", reject);
     ws.on("close", () => {
       if (!stopping) disconnects++;
+      // Nothing more will arrive: fail whatever this person was waiting on.
+      for (const { settle } of [...person.pending.values()]) {
+        settle({ type: "error", code: "disconnected" });
+      }
     });
   });
 }
@@ -113,11 +140,7 @@ function onMessage(person: Person, msg: Msg, welcomed: () => void): void {
     }
   }
   if (msg.requestId && (msg.type === "ack" || msg.type === "error")) {
-    const waiting = person.pending.get(msg.requestId);
-    if (!waiting) return;
-    person.pending.delete(msg.requestId);
-    if (msg.type === "error") errors++;
-    waiting.resolve(msg);
+    person.pending.get(msg.requestId)?.settle(msg);
   }
   // Events tagged with a requestId are the reply; keep what we need.
   if (msg.requestId && msg.type === "board_upserted") {
@@ -131,18 +154,36 @@ function onMessage(person: Person, msg: Msg, welcomed: () => void): void {
   }
 }
 
+/**
+ * Sends a request and resolves with its ack or error. Always settles: on a
+ * reply, after REQUEST_TIMEOUT_MS, or when the socket closes (both counted
+ * as errors), so the run can finish and report.
+ */
 function request(person: Person, body: Record<string, unknown>, measure = false): Promise<Msg> {
   const requestId = `r${++requestCounter}`;
   const sentAt = performance.now();
   return new Promise((resolve) => {
-    person.pending.set(requestId, {
-      sentAt,
-      resolve: (msg) => {
-        if (measure) requestLatencies.push(performance.now() - sentAt);
-        resolve(msg);
-      },
-    });
-    person.ws!.send(JSON.stringify({ opId: randomUUID(), ...body, requestId }));
+    const settle = (msg: Msg) => {
+      if (!person.pending.delete(requestId)) return; // already settled
+      clearTimeout(deadline);
+      if (msg.type === "error") {
+        errors++;
+        if (msg.code === "timeout") timeouts++;
+      } else if (measure) {
+        requestLatencies.push(performance.now() - sentAt);
+      }
+      resolve(msg);
+    };
+    const deadline = setTimeout(
+      () => settle({ type: "error", code: "timeout" }),
+      REQUEST_TIMEOUT_MS,
+    );
+    person.pending.set(requestId, { settle });
+    if (person.ws?.readyState === WebSocket.OPEN) {
+      person.ws.send(JSON.stringify({ opId: randomUUID(), ...body, requestId }));
+    } else {
+      settle({ type: "error", code: "disconnected" });
+    }
   });
 }
 
@@ -234,7 +275,7 @@ async function main(): Promise<void> {
     `throughput         ${(total / durationS).toFixed(1)} changes/s, ${(deliveries / durationS).toFixed(1)} deliveries/s`,
   );
   console.log(
-    `errors ${errors}, dropped connections ${disconnects}, missed deliveries ${expectedDeliveries - deliveries} of ${expectedDeliveries}`,
+    `errors ${errors} (${timeouts} timed out), dropped connections ${disconnects}, missed deliveries ${expectedDeliveries - deliveries} of ${expectedDeliveries}`,
   );
   process.exit(errors > 0 || disconnects > 0 || deliveries < expectedDeliveries ? 1 : 0);
 }

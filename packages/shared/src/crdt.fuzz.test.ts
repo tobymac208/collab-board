@@ -53,7 +53,8 @@ describe("card text CRDT under random concurrent editing", () => {
       const random = rng(seed);
       const origin = newCardDoc();
       applyUpdate(origin, seedUpdate("Plan", "notes"));
-      const replicas = [0, 1, 2].map(() => loadCardDoc(encodeState(origin)));
+      // Client ids come from the seed too, so a failing seed replays exactly.
+      const replicas = [1, 2, 3].map((n) => loadCardDoc(encodeState(origin), seed * 10 + n));
       const inboxes: Uint8Array[][] = replicas.map(() => []);
       replicas.forEach((doc, i) =>
         onDocUpdate(doc, (update, from) => {
@@ -95,9 +96,9 @@ describe("card text CRDT under random concurrent editing", () => {
   it("converges through state-vector syncs as well as live updates", () => {
     for (let seed = 100; seed < 130; seed++) {
       const random = rng(seed);
-      const a = newCardDoc();
+      const a = newCardDoc(seed * 10 + 1);
       applyUpdate(a, seedUpdate("x", ""));
-      const b = loadCardDoc(encodeState(a));
+      const b = loadCardDoc(encodeState(a), seed * 10 + 2);
       for (let i = 0; i < 40; i++) randomEdit(random() < 0.5 ? a : b, random);
       applyUpdate(b, diffSince(a, encodeStateVector(b)));
       applyUpdate(a, diffSince(b, encodeStateVector(a)));
@@ -165,6 +166,42 @@ describe("card text CRDT under random concurrent editing", () => {
     applyUpdate(target, merged);
     expect(readText(target, "description")).toBe(readText(doc, "description"));
     expect(merged).toEqual(mergeUpdates([...updates].reverse())); // canonical
+  });
+
+  it("rejects an update with a bad item without applying any of it", () => {
+    // Hand-built: client 5 types "a" in the title, then "b" in field 9.
+    // prettier-ignore
+    const bad = Uint8Array.from([
+      1, 1, 5, 2,                         // version, client table [5], two runs
+      0, 0, 1, 0, 0, 1, 0x61, 0,          // client 0, clock 0, lamport 1, field 0, no origin, "a"
+      0, 1, 2, 9, 1, 0, 0, 1, 0x62, 0,    // clock 1, lamport 2, field 9, origin (5, 0), "b"
+      0,                                  // no deletions
+    ]);
+    const doc = newCardDoc();
+    expect(() => applyUpdate(doc, bad)).toThrow(/unknown field/);
+    // Nothing was staged: the valid "a" alone still counts as new.
+    const justA = Uint8Array.from([1, 1, 5, 1, 0, 0, 1, 0, 0, 1, 0x61, 0, 0]);
+    expect(applyUpdate(doc, justA)).toBe(true);
+    expect(readText(doc, "title")).toBe("a");
+  });
+
+  it("rejects counters too large to stay exact", () => {
+    const doc = newCardDoc();
+    // version 1, one client (id 7), one run: client 0, clock 2^50 (LEB128), ...
+    const huge = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01]; // 2^49
+    const update = Uint8Array.from([1, 1, 7, 1, 0, ...huge, 1, 0, 0, 1, 0x61, 0, 0]);
+    expect(() => applyUpdate(doc, update)).toThrow(/out-of-range|malformed/);
+    expect(readText(doc, "title")).toBe("");
+  });
+
+  it("seeds and types text containing NUL the same way", () => {
+    const seeded = newCardDoc();
+    applyUpdate(seeded, seedUpdate("a\u0000b", ""));
+    const typed = newCardDoc();
+    editText(typed, "title", 0, 0, "a\u0000b");
+    expect(readText(seeded, "title")).toBe("ab");
+    expect(readText(typed, "title")).toBe("ab");
+    expect(readText(loadCardDoc(encodeState(seeded)), "title")).toBe("ab");
   });
 
   it("rejects malformed updates instead of corrupting the document", () => {

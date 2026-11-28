@@ -76,8 +76,18 @@ function randomClientId(): number {
 }
 
 export class CardDoc {
-  /** This replica's client id; new for every document object. */
-  readonly clientID = randomClientId();
+  /**
+   * This replica's client id; new for every document object. Tests may fix
+   * it (to replay a fuzz case exactly); it must never be the seed's 0.
+   */
+  readonly clientID: number;
+
+  constructor(clientID: number = randomClientId()) {
+    if (!Number.isSafeInteger(clientID) || clientID <= SEED_CLIENT_ID) {
+      throw new Error("a document's client id must be a positive integer");
+    }
+    this.clientID = clientID;
+  }
 
   #items = new Map<string, Item>();
   /** Items in document order, per field, tombstones included. */
@@ -214,8 +224,7 @@ export class CardDoc {
   /** Replaces `deleteCount` characters at `index` with `insert`, as one change. */
   edit(field: CardTextField, index: number, deleteCount: number, insert: string, origin?: unknown) {
     const f = fieldIndex(field);
-    // NUL is the stored stand-in for deleted text; it can't be real text.
-    insert = insert.replaceAll(BLANK, "");
+    insert = storable(insert);
     const deleted: Item[] = [];
     for (let i = 0; i < deleteCount; i++) {
       const item = this.#visibleAt(f, index); // the next one slides into place
@@ -273,13 +282,17 @@ export class CardDoc {
 
   apply(update: Uint8Array, origin: unknown): boolean {
     const decoded = decodeUpdate(update);
+    // Check the whole update before staging any of it, so a bad one leaves
+    // the document untouched.
+    for (const item of decoded.items) {
+      if (item.field < 0 || item.field >= CARD_TEXT_FIELDS.length) {
+        throw new Error("card text update refers to an unknown field");
+      }
+    }
     let changed = false;
     for (const item of decoded.items) {
       const key = keyOf(item);
       if (this.#items.has(key) || this.#pending.has(key)) continue;
-      if (item.field < 0 || item.field >= CARD_TEXT_FIELDS.length) {
-        throw new Error("card text update refers to an unknown field");
-      }
       this.#pending.set(key, item);
       changed = true;
     }
@@ -379,13 +392,13 @@ export class CardDoc {
 
 // ---- public functions (the interface the app uses) ---------------------------
 
-export function newCardDoc(): CardDoc {
-  return new CardDoc();
+export function newCardDoc(clientID?: number): CardDoc {
+  return new CardDoc(clientID);
 }
 
 /** A document from its encoded state (as stored, or as saved offline). */
-export function loadCardDoc(state: Uint8Array): CardDoc {
-  const doc = new CardDoc();
+export function loadCardDoc(state: Uint8Array, clientID?: number): CardDoc {
+  const doc = new CardDoc(clientID);
   doc.apply(state, undefined);
   return doc;
 }
@@ -402,7 +415,7 @@ export function loadCardDoc(state: Uint8Array): CardDoc {
 export function seedUpdate(title: string, description: string): Uint8Array {
   const items: Item[] = [];
   let clock = 0;
-  for (const [field, text] of [title, description].entries()) {
+  for (const [field, text] of [storable(title), storable(description)].entries()) {
     let origin: Id | null = null;
     for (let i = 0; i < text.length; i++) {
       const item: Item = {
@@ -551,6 +564,17 @@ export function createUndo(doc: CardDoc, field: CardTextField, origin: unknown):
   let lastAt = 0;
   const manager = { field };
   undoManagers.add(manager);
+  /**
+   * Undoing a deletion types the text back as new characters with new ids.
+   * Older history steps still name the old ids, so map each old id to the
+   * character that replaced it, and follow the map when acting on a step.
+   */
+  const replaced = new Map<string, Item>();
+  const current = (item: Item): Item => {
+    let at = item;
+    for (let next = replaced.get(keyOf(at)); next; next = replaced.get(keyOf(at))) at = next;
+    return at;
+  };
 
   const own = (items: Item[]) => items.filter((i) => i.field === f);
 
@@ -563,7 +587,16 @@ export function createUndo(doc: CardDoc, field: CardTextField, origin: unknown):
     const top = undoStack.at(-1);
     if (top && now - lastAt < UNDO_GROUP_MS) {
       top.inserted.push(...inserted);
-      top.deleted.push(...deleted);
+      // Text typed and deleted again within one burst cancels out: undoing
+      // the burst should neither restore it nor try to delete it.
+      const typedHere = new Set(top.inserted.map((i) => keyOf(current(i))));
+      for (const item of deleted) {
+        if (typedHere.has(keyOf(item))) {
+          top.inserted = top.inserted.filter((i) => keyOf(current(i)) !== keyOf(item));
+        } else {
+          top.deleted.push(item);
+        }
+      }
     } else {
       undoStack.push({ inserted, deleted });
     }
@@ -587,12 +620,20 @@ export function createUndo(doc: CardDoc, field: CardTextField, origin: unknown):
       const text = run.map((i) => i.char).join("");
       if (!text) continue;
       const index = doc.restoreIndex(run[0]!);
-      const stopCapture = doc.onChange((change) => result.inserted.push(...own(change.inserted)));
+      const restored: Item[] = [];
+      const stopCapture = doc.onChange((change) => restored.push(...own(change.inserted)));
       doc.edit(field, index, 0, text, manager);
       stopCapture();
+      result.inserted.push(...restored);
+      // One new character per old one (text dropped from storage is skipped
+      // above, so a run with any missing text isn't restored at all).
+      if (restored.length === run.length) {
+        run.forEach((old, i) => replaced.set(keyOf(old), restored[i]!));
+      }
     }
-    // Delete what was inserted (if nobody else already has).
-    const removed = doc.deleteItems(step.inserted, manager);
+    // Delete what was inserted (if nobody else already has), following any
+    // characters an undo has since replaced.
+    const removed = doc.deleteItems(step.inserted.map(current), manager);
     result.deleted.push(...removed.map((i) => ({ ...i, deleted: false })));
     return result;
   }
@@ -652,9 +693,9 @@ class Reader {
     for (;;) {
       const b = this.byte();
       n += (b & 0x7f) * scale;
+      if (n > MAX_COUNTER) throw new Error("card text update has an out-of-range number");
       if (b < 0x80) return n;
       scale *= 0x80;
-      if (scale > 2 ** 56) throw new Error("card text update has a malformed number");
     }
   }
   units(count: number): string {
@@ -674,6 +715,20 @@ class Reader {
 const HAS_ORIGIN = 1;
 /** Stands in for a deleted character's text, which is never stored. */
 const BLANK = "\u0000";
+
+/**
+ * Text as the document can hold it. NUL is the stored stand-in for deleted
+ * text, so it can't also be real text; seeds and edits both drop it, so a
+ * seed built from text containing NUL matches what typing it would give.
+ */
+const storable = (text: string) => text.replaceAll(BLANK, "");
+
+/**
+ * Largest clock or timestamp accepted from an update. Leaves room for
+ * millions of further edits while staying exactly representable (below
+ * 2^53), so `clock + 1` never loses precision or becomes unencodable.
+ */
+const MAX_COUNTER = 2 ** 48;
 
 /**
  * Canonical encoding: a table of the client ids involved, then items sorted
@@ -798,7 +853,12 @@ function decodeUpdate(update: Uint8Array): { items: Item[]; deletes: Set<string>
     const flags = r.byte();
     const origin = flags & HAS_ORIGIN ? { client: client(r.uint()), clock: r.uint() } : null;
     const length = r.uint();
-    if (length === 0 || items.length + length > MAX_DECODED_ITEMS) {
+    if (
+      length === 0 ||
+      items.length + length > MAX_DECODED_ITEMS ||
+      clock + length > MAX_COUNTER ||
+      lamport + length > MAX_COUNTER
+    ) {
       throw new Error("card text update has a malformed run");
     }
     const text = r.units(length);
@@ -821,7 +881,7 @@ function decodeUpdate(update: Uint8Array): { items: Item[]; deletes: Set<string>
     const author = client(r.uint());
     const clock = r.uint();
     const length = r.uint();
-    if (length === 0 || deletes.size + length > MAX_DECODED_ITEMS) {
+    if (length === 0 || deletes.size + length > MAX_DECODED_ITEMS || clock + length > MAX_COUNTER) {
       throw new Error("card text update has a malformed deletion");
     }
     for (let k = 0; k < length; k++) deletes.add(keyOf({ client: author, clock: clock + k }));

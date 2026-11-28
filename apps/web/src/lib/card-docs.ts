@@ -170,7 +170,10 @@ export class CardDocs {
     });
     entry.awareness.on("update", ({ added, updated, removed }, origin) => {
       this.#changed();
-      if (origin === REMOTE || !this.#live) return;
+      // Only announce our own changes: not others' states we merely heard
+      // about, and not others we stopped hearing from (a timeout here says
+      // nothing about whether they're still connected to everyone else).
+      if (origin === REMOTE || origin === "timeout" || !this.#live) return;
       const changed = [...added, ...updated, ...removed];
       void this.send({
         type: "card_awareness",

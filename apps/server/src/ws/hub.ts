@@ -34,6 +34,8 @@ export class Hub {
   #sockets = new Map<WebSocket, { user: User; boardId: string | null; cardId: string | null }>();
   #byUser = new Map<string, Set<WebSocket>>();
   #byBoard = new Map<string, Set<WebSocket>>();
+  /** Board subscriptions on the bus, resolving once they're active. */
+  #boardReady = new Map<string, Promise<void>>();
   /** Other instances' viewers, per board, per instance. */
   #remote = new Map<string, Map<string, RemotePresence>>();
   #timer: ReturnType<typeof setInterval>;
@@ -46,7 +48,9 @@ export class Hub {
   add(socket: WebSocket, user: User): void {
     this.#sockets.set(socket, { user, boardId: null, cardId: null });
     if (addTo(this.#byUser, user.id, socket)) {
-      this.bus.subscribe(`user:${user.id}`, (m) => this.#onUserMessage(user.id, m as BusMessage));
+      this.bus
+        .subscribe(`user:${user.id}`, (m) => this.#onUserMessage(user.id, m as BusMessage))
+        .catch(() => {}); // logged by the bus; board-list updates also arrive on reload
     }
     metrics.sockets.set(this.#sockets.size);
   }
@@ -63,19 +67,35 @@ export class Hub {
     metrics.sockets.set(this.#sockets.size);
   }
 
-  /** Subscribes a socket to a board, replacing any board it had open. */
-  open(socket: WebSocket, boardId: string): void {
+  /**
+   * Subscribes a socket to a board, replacing any board it had open.
+   * Resolves once this instance hears the board's changes from every
+   * instance, so a snapshot read after it can't miss one (including when
+   * another socket here started the subscription and it's still pending).
+   */
+  open(socket: WebSocket, boardId: string): Promise<void> {
     const entry = this.#sockets.get(socket);
-    if (!entry || entry.boardId === boardId) return;
-    this.#leave(socket);
-    entry.boardId = boardId;
-    entry.cardId = null;
-    if (addTo(this.#byBoard, boardId, socket)) {
-      this.bus.subscribe(`board:${boardId}`, (m) => this.#onBoardMessage(boardId, m as BusMessage));
-      // Ask the other instances who's there (they answer with presence).
-      this.#publish(boardId, { kind: "presence_query", instance: this.bus.instanceId });
+    if (!entry) return Promise.resolve();
+    if (entry.boardId !== boardId) {
+      this.#leave(socket);
+      entry.boardId = boardId;
+      entry.cardId = null;
+      if (addTo(this.#byBoard, boardId, socket)) {
+        const ready = this.bus.subscribe(`board:${boardId}`, (m) =>
+          this.#onBoardMessage(boardId, m as BusMessage),
+        );
+        this.#boardReady.set(boardId, ready);
+        // Once subscribed, ask the other instances who's there (they answer
+        // with presence; asking earlier could miss the answers).
+        ready
+          .then(() =>
+            this.#publish(boardId, { kind: "presence_query", instance: this.bus.instanceId }),
+          )
+          .catch(() => {}); // the caller sees the failure through the returned promise
+      }
+      this.#presenceChanged(boardId);
     }
-    this.#presenceChanged(boardId);
+    return this.#boardReady.get(boardId) ?? Promise.resolve();
   }
 
   /** Unsubscribes a socket from a board, if that's the board it has open. */
@@ -164,6 +184,7 @@ export class Hub {
     this.#presenceChanged(boardId);
     if (last) {
       this.bus.unsubscribe(`board:${boardId}`);
+      this.#boardReady.delete(boardId);
       this.#remote.delete(boardId);
     }
   }
@@ -177,6 +198,7 @@ export class Hub {
       }
     }
     if (this.#byBoard.delete(boardId)) this.bus.unsubscribe(`board:${boardId}`);
+    this.#boardReady.delete(boardId);
     this.#remote.delete(boardId);
   }
 

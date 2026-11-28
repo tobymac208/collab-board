@@ -18,7 +18,8 @@ import {
   type TestClient,
   type TestServer,
 } from "../test/harness.ts";
-import { MemoryBusNetwork } from "./bus.ts";
+import { connect as netConnect } from "node:net";
+import { MemoryBus, MemoryBusNetwork } from "./bus.ts";
 
 // Two server instances sharing one database, talking over an in-memory bus
 // (the same interface Redis provides in production).
@@ -171,7 +172,92 @@ describe("several server instances", () => {
   });
 });
 
+describe("subscribing to a board on the bus", () => {
+  /** A bus whose board subscriptions become active only when the test says so. */
+  class GatedBus extends MemoryBus {
+    gates: { resolve: () => void; reject: (err: Error) => void }[] = [];
+    override subscribe(channel: string, handler: (payload: unknown) => void): Promise<void> {
+      if (!channel.startsWith("board:")) return super.subscribe(channel, handler);
+      return new Promise<void>((resolve, reject) => {
+        this.gates.push({
+          resolve: () => {
+            void super.subscribe(channel, handler);
+            resolve();
+          },
+          reject,
+        });
+      });
+    }
+  }
+
+  it("answers open_board only once the subscription is active", async () => {
+    const network = new MemoryBusNetwork();
+    const bus = new GatedBus(network);
+    const gated = await startServer(getDb(), [], { bus });
+    try {
+      const account = await signup(gated);
+      const client = await connect(gated, account.cookie);
+      const { board } = only(
+        await client.request({ type: "create_board", name: "Gated" }),
+        "board_upserted",
+      );
+      let answered = false;
+      const opened = client.request({ type: "open_board", boardId: board.id }).then((events) => {
+        answered = true;
+        return events;
+      });
+      await new Promise((r) => setTimeout(r, 50));
+      expect(answered).toBe(false); // still waiting on the subscription
+      bus.gates[0]!.resolve();
+      expect(only(await opened, "board_snapshot").board.id).toBe(board.id);
+    } finally {
+      await gated.close();
+    }
+  });
+
+  it("refuses open_board if the subscription fails, leaving the board closed", async () => {
+    const network = new MemoryBusNetwork();
+    const bus = new GatedBus(network);
+    const gated = await startServer(getDb(), [], { bus });
+    try {
+      const account = await signup(gated);
+      const client = await connect(gated, account.cookie);
+      const { board } = only(
+        await client.request({ type: "create_board", name: "Gated" }),
+        "board_upserted",
+      );
+      const opened = client.request({ type: "open_board", boardId: board.id });
+      await new Promise((r) => setTimeout(r, 20));
+      bus.gates[0]!.reject(new Error("redis down"));
+      await expect(opened).rejects.toThrow();
+      // Trying again subscribes afresh.
+      const retry = client.request({ type: "open_board", boardId: board.id });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(bus.gates).toHaveLength(2);
+      bus.gates[1]!.resolve();
+      expect(only(await retry, "board_snapshot").board.id).toBe(board.id);
+    } finally {
+      await gated.close();
+    }
+  });
+});
+
 describe("metrics", () => {
+  it("survives a malformed request target", async () => {
+    const [host, port] = a.base.split(":") as [string, string];
+    const reply = await new Promise<string>((resolve, reject) => {
+      const socket = netConnect(Number(port), host, () => {
+        socket.write("GET //[ HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+      });
+      let data = "";
+      socket.on("data", (chunk) => (data += chunk.toString()));
+      socket.on("end", () => resolve(data));
+      socket.on("error", reject);
+    });
+    expect(reply).toMatch(/^HTTP\/1\.1 \d{3}/);
+    expect((await fetch(`http://${a.base}/health`)).status).toBe(200); // still up
+  });
+
   it("serves Prometheus metrics, counting requests and events", async () => {
     const { alice, column } = await setup();
     await alice.request({ type: "create_card", columnId: column.id, title: "counted" });

@@ -19,7 +19,12 @@ export interface Bus {
   /** Identifies this instance; messages it sent come back to nobody here. */
   readonly instanceId: string;
   publish(channel: string, payload: unknown): void;
-  subscribe(channel: string, handler: (payload: unknown) => void): void;
+  /**
+   * Starts delivering a channel's messages to `handler`. Resolves once the
+   * subscription is active, i.e. messages published from then on will
+   * arrive (immediately for in-process buses; after Redis confirms it).
+   */
+  subscribe(channel: string, handler: (payload: unknown) => void): Promise<void>;
   unsubscribe(channel: string): void;
   close(): Promise<void>;
 }
@@ -28,7 +33,9 @@ export interface Bus {
 export class LocalBus implements Bus {
   readonly instanceId = randomUUID();
   publish(): void {}
-  subscribe(): void {}
+  subscribe(): Promise<void> {
+    return Promise.resolve();
+  }
   unsubscribe(): void {}
   async close(): Promise<void> {}
 }
@@ -69,8 +76,9 @@ export class MemoryBus implements Bus {
   publish(channel: string, payload: unknown): void {
     this.network.deliver(this, channel, payload);
   }
-  subscribe(channel: string, handler: (payload: unknown) => void): void {
-    this.#handlers.set(channel, handler);
+  subscribe(channel: string, handler: (payload: unknown) => void): Promise<void> {
+    this.#handlers.set(channel, handler); // active right away
+    return Promise.resolve();
   }
   unsubscribe(channel: string): void {
     this.#handlers.delete(channel);
@@ -111,8 +119,8 @@ export class RedisBus implements Bus {
     this.pub.publish(channel, message).catch(this.onError);
   }
 
-  subscribe(channel: string, handler: (payload: unknown) => void): void {
-    this.sub
+  subscribe(channel: string, handler: (payload: unknown) => void): Promise<void> {
+    return this.sub
       .subscribe(channel, (raw) => {
         let message: { from?: unknown; payload?: unknown };
         try {
@@ -122,7 +130,10 @@ export class RedisBus implements Bus {
         }
         if (message.from !== this.instanceId) handler(message.payload);
       })
-      .catch(this.onError);
+      .catch((err: unknown) => {
+        this.onError(err);
+        throw err;
+      });
   }
 
   unsubscribe(channel: string): void {

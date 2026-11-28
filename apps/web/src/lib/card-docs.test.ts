@@ -190,6 +190,33 @@ describe("CardDocs", () => {
     expect(states).toContainEqual(expect.objectContaining({ user: { name: "Alice" } }));
   });
 
+  it("doesn't announce others as gone when it merely stops hearing from them", async () => {
+    const server = new FakeServer();
+    const alice = server.connect();
+    const bob = server.connect();
+    alice.open(CARD);
+    bob.open(CARD);
+    await settle();
+    const aliceId = alice.get(CARD)!.awareness.clientID;
+    alice.get(CARD)!.awareness.setLocalState({ user: { name: "Alice" } });
+    await settle();
+    // Alice's connection drops; Bob's stays up and times her out.
+    server.setOnline(alice, false);
+    const before = server.sent.length;
+    await vi.advanceTimersByTimeAsync(40_000);
+    expect(bob.get(CARD)!.awareness.getStates().has(aliceId)).toBe(false);
+    const speaksForAlice = server.sent
+      .slice(before)
+      .some(
+        (body) =>
+          body.type === "card_awareness" &&
+          (
+            JSON.parse(new TextDecoder().decode(fromBase64(body.update))) as { client: number }[]
+          ).some((entry) => entry.client === aliceId),
+      );
+    expect(speaksForAlice).toBe(false);
+  });
+
   it("reports errors other than disconnects", async () => {
     const onError = vi.fn();
     const server = new FakeServer();
